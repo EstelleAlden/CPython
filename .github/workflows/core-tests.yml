@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: cpython-android-apk-build
@@ -24,6 +24,29 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+      - name: Detect whether this push should produce a release APK
+        id: release_scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 版本記錄檔由成功 CI 後的人工提交更新；該提交只驗證，不重建 APK。
+          if [[ "$GITHUB_EVENT_NAME" != "push" || "$GITHUB_REF" != "refs/heads/main" ]]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          before="$(jq -r '.before // empty' "$GITHUB_EVENT_PATH")"
+          if [[ ! "$before" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Push event does not contain a valid before commit SHA: $before"
+            exit 1
+          fi
+          mapfile -t changed_files < <(git diff --name-only "$before" "$GITHUB_SHA")
+          if [[ "${#changed_files[@]}" -eq 1 && "${changed_files[0]}" == "version-code.txt" ]]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "Only version-code.txt changed; release APK build is intentionally skipped."
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "Source change detected; release APK build is enabled."
+          fi
       - name: Verify workflow supply-chain pins
         run: |
           python3 scripts/check-workflow-pins.py
@@ -309,7 +332,7 @@ jobs:
                   print(f"  - {name}")
           PY
       - name: Prepare Official CPython release signing key
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.release_scope.outputs.enabled == 'true'
         shell: bash
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -339,7 +362,7 @@ jobs:
           echo "CPYTHON_RELEASE_STORE_FILE=$keystore_path" >> "$GITHUB_ENV"
           echo "Verified the configured Official CPython release Keystore and alias."
       - name: Build and verify R8-minified Official CPython release APK
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.release_scope.outputs.enabled == 'true'
         id: release_apk
         shell: bash
         env:
@@ -601,7 +624,7 @@ jobs:
           echo "certificate_sha256=$cert_sha256" >> "$GITHUB_OUTPUT"
 
       - name: Verify third-party license texts are packaged in the signed APK
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.release_scope.outputs.enabled == 'true'
         env:
           OFFICIAL_RELEASE_APK: ${{ steps.release_apk.outputs.path }}
         shell: bash
@@ -635,7 +658,7 @@ jobs:
           print(f"Verified {len(required)} non-empty upstream license assets in {apk} ({os.path.getsize(apk)} bytes).")
           PY
       - name: Verify selected CPython ABI assets in signed APK
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.release_scope.outputs.enabled == 'true'
         shell: bash
         env:
           OFFICIAL_RELEASE_APK: ${{ steps.release_apk.outputs.path }}
@@ -723,7 +746,7 @@ jobs:
           print(f"Verified {len(apk_files)} APK file(s); no x86_64 APK contents found.")
           PY
       - name: Verify 16 KB native library compatibility in signed Official CPython release APK
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.release_scope.outputs.enabled == 'true'
         shell: bash
         env:
           OFFICIAL_RELEASE_APK: ${{ steps.release_apk.outputs.path }}
@@ -876,7 +899,7 @@ jobs:
           if-no-files-found: error
           retention-days: 90
       - name: Upload signed Official CPython release APK artifact
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.release_scope.outputs.enabled == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cpython-android-release-${{ steps.build_number.outputs.build }}
@@ -889,56 +912,3 @@ jobs:
         run: |
           set -euo pipefail
           rm -f "$RUNNER_TEMP/cpython-release-keystore.jks"
-      - name: Record successful Android versionCode
-        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
-        env:
-          VERSION_CODE: ${{ steps.version_code.outputs.value }}
-        with:
-          script: |
-            const { owner, repo } = context.repo;
-            const path = "version-code.txt";
-            const next = Number(process.env.VERSION_CODE);
-            if (!Number.isSafeInteger(next) || next < 1 || next > 2100000000) {
-              throw new Error(`Invalid candidate Android versionCode: ${process.env.VERSION_CODE}`);
-            }
-
-            // 以最新 main 檔案為基準，並確認候選值恰好遞增一。
-            const response = await github.rest.repos.getContent({
-              owner,
-              repo,
-              path,
-              ref: "main"
-            });
-            if (Array.isArray(response.data) || !response.data.content || !response.data.sha) {
-              throw new Error("Successful versionCode state file is not a readable non-empty file.");
-            }
-            const currentText = Buffer.from(response.data.content, "base64").toString("utf8").trim();
-            if (!/^\d+$/.test(currentText)) {
-              throw new Error(`Stored successful versionCode is invalid: ${currentText}`);
-            }
-            const current = Number(currentText);
-            if (!Number.isSafeInteger(current) || next !== current + 1 || next > 2100000000) {
-              throw new Error(`VersionCode state changed unexpectedly: stored=${currentText}, candidate=${next}`);
-            }
-
-            // 明確指定已驗證的帳號作者／提交者，避免 Contributors 顯示 github-actions[bot]。
-            const identity = {
-              name: "EstelleAlden",
-              email: "20414147+EstelleAlden@users.noreply.github.com"
-            };
-            const updated = await github.rest.repos.createOrUpdateFileContents({
-              owner,
-              repo,
-              path,
-              message: `Record successful Android versionCode ${next}`,
-              content: Buffer.from(`${next}\n`, "utf8").toString("base64"),
-              sha: response.data.sha,
-              branch: "main",
-              author: identity,
-              committer: identity
-            });
-            if (!updated.data.content || !updated.data.content.sha || !updated.data.commit || !updated.data.commit.sha) {
-              throw new Error("GitHub did not confirm the versionCode file and commit update.");
-            }
-            core.info(`Recorded successful Android versionCode ${next} in commit ${updated.data.commit.sha} with EstelleAlden as author and committer.`);
